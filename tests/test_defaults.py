@@ -4,9 +4,13 @@ Covers: numeric/bool/string default extraction, flag aliases, placeholder
 normalization, prio mapping, _KNOWN_STRING_DEFAULTS, chat template extraction,
 version parsing, and fallback behavior when llama-server is unavailable.
 
-`tests/data/llama-server-help-b10825.txt` is a real `llama-server --help`
-capture (build 10825, new srv-prefixed format). The old-format sample below
-is a minimal reconstruction of legacy (pre-9174) single-line help entries.
+`tests/data/llama-server-help-b10825.txt` and
+`tests/data/llama-server-help-b12973.txt` are real `llama-server --help`
+captures (new srv-prefixed format). b10825 is kept as the baseline the
+schema originally tracked; b12973 is the current reference and covers the
+later parameter additions and the "default: follows --device" wording.
+The old-format sample below is a minimal reconstruction of legacy
+(pre-9174) single-line help entries.
 """
 from pathlib import Path
 
@@ -23,6 +27,7 @@ from core.defaults import (
 
 DATA_DIR = Path(__file__).parent / "data"
 HELP_NEW = (DATA_DIR / "llama-server-help-b10825.txt").read_text(encoding="utf-8")
+HELP_CURRENT = (DATA_DIR / "llama-server-help-b12973.txt").read_text(encoding="utf-8")
 
 # Legacy (old-format) help: one line per flag, defaults inline
 HELP_OLD = """\
@@ -84,6 +89,22 @@ class TestParseHelpNewFormat:
         )
         assert d["fit"] == "on"
 
+    def test_device_follows_placeholder_is_not_a_value(self):
+        # llama.cpp #28390 (b10825+) changed both descriptions to
+        # "(none = don't offload, default: follows --device)". The generic
+        # "default: (\S+)" fallback would otherwise store the literal word
+        # "follows" as the device, and the UI would show/emit it.
+        text = (
+            "-mmdev, --mmproj-device DEVICE          device to use for multimodal projector\n"
+            "                                        (none = don't offload, default: follows --device)\n"
+            "--spec-draft-device, -devd, --device-draft <dev1,dev2,..>\n"
+            "                                        comma-separated list of devices for the draft model\n"
+            "                                        (none = don't offload, default: follows --device)\n"
+        )
+        d = _parse_help_to_defaults(text)
+        assert d["mmproj_device"] == ""
+        assert d["device_draft"] == ""
+
     def test_placeholder_api_key_normalized_to_empty(self):
         d = _parse_help_to_defaults(HELP_NEW)
         assert d["api_key"] == ""
@@ -113,6 +134,56 @@ class TestParseHelpNewFormat:
         # Same shape as -lv: list items, then "(default: auto)".
         d = _parse_help_to_defaults(HELP_NEW)
         assert d["reasoning_format"] == "auto"
+
+
+# ---------------------------------------------------------------------------
+# Current format (real capture, build 12973)
+# ---------------------------------------------------------------------------
+
+class TestParseHelpCurrent:
+    """b12973 capture: the wording/params added after the original baseline."""
+
+    def test_device_placeholders_are_not_values(self):
+        # #28390: both device descriptions say "default: follows --device".
+        d = _parse_help_to_defaults(HELP_CURRENT)
+        assert d["mmproj_device"] == ""
+        assert d["device_draft"] == ""
+
+    def test_newer_params_parse_to_fallback(self):
+        d = _parse_help_to_defaults(HELP_CURRENT)
+        assert d["moe_cache_cpu_share"] == 0.0
+        assert d["kv_unified_per_slot"] == 0
+        assert d["spec_default"] is False
+
+    def test_capture_contains_new_flags(self):
+        for flag in ("--ui-agent", "--allow-unauthenticated-tools",
+                     "--moe-cache-cpu-share", "--kv-unified-per-slot",
+                     "--shard", "--spec-default"):
+            assert flag in HELP_CURRENT, flag
+
+    def test_chat_templates_still_parse(self):
+        names = get_chat_templates(help_text=HELP_CURRENT)
+        assert "chatml" in names
+        assert len(names) >= 40
+
+
+class TestHelpLongFlags:
+    def test_mixed_aliases_and_wrapped_specs(self):
+        text = (
+            "--repack, -nr, --no-repack      whether to repack weights\n"
+            "-c,    --ctx-size N              context size\n"
+            "--cache-idle-slots, --no-cache-idle-slots\n"
+            "                                 save idle slots\n"
+            "  -x, --not-a-definition\n"
+        )
+        flags = D.help_long_flags(text)
+        assert {"--repack", "--no-repack", "--ctx-size",
+                "--cache-idle-slots", "--no-cache-idle-slots"} <= flags
+        # indented description lines are not option definitions
+        assert "--not-a-definition" not in flags
+
+    def test_empty(self):
+        assert D.help_long_flags("") == set()
 
 
 # ---------------------------------------------------------------------------
@@ -316,8 +387,9 @@ class TestUserInputParams:
         # 67 original inline keys, minus the 4 genuine server defaults
         # (tools, sampler_seq, cors_origins, cors_headers) exposed to the check,
         # plus log_verbosity (launcher runs llama-server at trace by default),
-        # plus mmproj_device + video_ffmpeg_dir (machine-local paths/devices)
-        assert len(D.USER_INPUT_PARAMS) == 66
+        # plus mmproj_device + video_ffmpeg_dir (machine-local paths/devices),
+        # plus shard (extra GGUF shard paths)
+        assert len(D.USER_INPUT_PARAMS) == 67
 
     def test_exposed_keys_exist(self):
         for key in ("tools", "sampler_seq", "cors_origins", "cors_headers"):

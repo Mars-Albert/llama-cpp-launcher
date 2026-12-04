@@ -65,6 +65,22 @@ def test_overwrite_keeps_created(presets_dir):
     assert cfg.list_presets()[0]["created"] == first_created
 
 
+def test_load_preset_drops_removed_defrag_thold(presets_dir):
+    # --defrag-thold was removed from llama-server; keeping it in a preset
+    # would make the server exit with "invalid argument" on start.
+    f = presets_dir / "old_params.json"
+    f.write_text(json.dumps({
+        "name": "old_params", "version": 1,
+        "created": "2025-01-02T03:04:05",
+        "params": {"defrag_thold": 0.5, "temp": 0.2},
+    }), encoding="utf-8")
+    cfg = ConfigManager(dict(_FALLBACK_DEFAULTS))
+    merged = cfg.load_preset("old_params")
+    assert "defrag_thold" not in merged
+    assert merged["temp"] == 0.2
+    assert "defrag_thold" not in cfg.preset_stored_keys("old_params")
+
+
 @pytest.fixture
 def window(tmp_path, monkeypatch):
     d = tmp_path / "presets"

@@ -406,9 +406,9 @@ def test_control_buttons_wear_the_accent_style(temp_settings):
         assert w.btn_start.text() == "▶ 启动"
         assert w.btn_stop.text() == "■ 停止"
         assert w.btn_copy_cmd.text() == "📋 复制"
-        assert w.btn_webui.text() == "🌐 WebUI"
+        assert w.btn_webui.text() == "🌐 Llama Chat"
         assert w.btn_start.toolTip() == "启动服务"
-        assert w.btn_webui.toolTip() == "打开WebUI"
+        assert w.btn_webui.toolTip() == "打开 Llama Chat"
     finally:
         w.close()
 

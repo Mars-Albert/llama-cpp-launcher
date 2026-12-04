@@ -241,6 +241,10 @@ class ConfigManager:
         if "checkpoint_every_n_tokens" in params and "checkpoint_min_step" not in params:
             params["checkpoint_min_step"] = params.pop("checkpoint_every_n_tokens")
         params.pop("ctx_size_draft", None)
+        # --defrag-thold was removed from llama-server (it rejects the flag
+        # as an unknown argument), so a preset carrying it would make the
+        # server fail to start. Drop it silently; the parameter is gone.
+        params.pop("defrag_thold", None)
         # C3: return the merged params instead of mutating self.current —
         # MainWindow.params is the single source of truth
         merged = dict(self._defaults)
@@ -274,6 +278,7 @@ class ConfigManager:
             keys.discard("checkpoint_every_n_tokens")
             keys.add("checkpoint_min_step")
         keys.discard("ctx_size_draft")
+        keys.discard("defrag_thold")
         return keys
 
     def delete_preset(self, name):

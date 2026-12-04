@@ -50,6 +50,7 @@ from ui.command_builder import CommandBuilder, quote_arg, EXPLICIT_ELIGIBLE_KEYS
 from ui.runtime_info import build_info_html, empty_info_html
 from core.runner import ServerRunner
 from core.params_schema import PARAMS_BY_KEY
+from core.validation import startup_conflicts
 from core.i18n import t, get_language, set_language
 from ui.model_browser import ModelBrowser
 from ui.basic_panel import BasicPanel, ElidingLabel
@@ -59,7 +60,7 @@ from ui.frameless import (TitleBar, FramelessDialog, install_frameless,
                           app_icon)
 from ui.message_box import ThemedMessageBox
 from ui.live_metrics import LiveMetricsBar
-from ui.live_stats import LiveStatsWorker
+from ui.live_stats import LiveStatsWorker, http_host, url_host
 
 try:
     # Single source of truth for the launcher version (build_config.py is
@@ -266,7 +267,7 @@ class _StartupInfoWorker(QThread):
     """
     version_ready = pyqtSignal(str, str, str)  # version_num, commit, raw_line
     version_failed = pyqtSignal(str)  # error_type: "not_found", "no_version", "error"
-    defaults_ready = pyqtSignal(dict, list)  # defaults, chat_templates
+    defaults_ready = pyqtSignal(dict, list, object)  # defaults, chat_templates, help flags
     devices_ready = pyqtSignal(list)  # E8: list of device dicts (may be empty = CPU-only)
 
     def run(self):
@@ -319,12 +320,14 @@ class _StartupInfoWorker(QThread):
 
     def _emit_defaults(self):
         try:
-            from core.defaults import fetch_help_text, get_default_params, get_chat_templates
+            from core.defaults import (fetch_help_text, get_default_params,
+                                       get_chat_templates, help_long_flags)
             help_text = fetch_help_text(server_path=self.server_path)
             if help_text and help_text.strip():
                 self.defaults_ready.emit(
                     get_default_params(help_text=help_text),
                     get_chat_templates(help_text=help_text),
+                    help_long_flags(help_text),
                 )
                 # E8: probe the actual GPU devices (only when this build has
                 # the flag; older versions skip silently)
@@ -997,10 +1000,10 @@ class MainWindow(QMainWindow):
         self.btn_copy_cmd.setFixedHeight(28)
         self.btn_copy_cmd.setObjectName("copyBtn")
         self.btn_copy_cmd.setToolTip(t("复制命令"))
-        self.btn_webui = QPushButton(t("🌐 WebUI"))
+        self.btn_webui = QPushButton(t("🌐 Llama Chat"))
         self.btn_webui.setFixedHeight(28)
         self.btn_webui.setObjectName("webuiBtn")
-        self.btn_webui.setToolTip(t("打开WebUI"))
+        self.btn_webui.setToolTip(t("打开 Llama Chat"))
 
         self.btn_start.clicked.connect(self._start_server)
         self.btn_stop.clicked.connect(self._stop_server)
@@ -1712,12 +1715,23 @@ class MainWindow(QMainWindow):
             ThemedMessageBox.warning(self, t("警告"), t("模型文件不存在:\n{model_path}", model_path=model_path))
             return False
 
+        # llama-server ≥ #32377 exits during argument parsing for this
+        # combination; warn before spawning so the failure is explained.
+        if "ignore_eos_grammar" in startup_conflicts(v):
+            ThemedMessageBox.warning(
+                self, t("警告"),
+                t("「忽略 EOS」(--ignore-eos) 与 Grammar / JSON Schema 不能同时启用；"
+                  "llama-server 会拒绝启动，请关闭其中之一。"))
+            return False
+
         host = v.get('host', '127.0.0.1')
         port = v.get("port", DEFAULT_PORT)
-        # A7: probe the host that will actually be bound. 0.0.0.0/:: accept
-        # loopback connections, so 127.0.0.1 is the right probe target then.
-        check_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-        if self._is_port_in_use(port, check_host):
+        # A7: probe the host that will actually be bound. --host may be a
+        # comma-separated list and may contain .sock paths; http_host()
+        # returns the first TCP address (wildcards -> loopback) or None for
+        # a pure UNIX-socket bind, where a TCP port check is meaningless.
+        check_host = http_host(host)
+        if check_host is not None and self._is_port_in_use(port, check_host):
             reply = ThemedMessageBox.question(
                 self, t("端口占用"),
                 t("端口 {port} 可能已被占用，是否继续？", port=port),
@@ -1740,9 +1754,14 @@ class MainWindow(QMainWindow):
         self._log_banner("")
 
         self.runner.start(args, work_dir=str(self.work_dir))
-        msg = t("🔄 正在启动服务: http://{host}:{port}", host=host, port=port)
-        if host == "0.0.0.0":
-            msg += t("  ⚠️ 监听所有网卡，局域网可访问")
+        if check_host is None:
+            msg = t("🔄 正在启动服务: {host}", host=host)
+        else:
+            msg = t("🔄 正在启动服务: http://{host}:{port}",
+                    host=url_host(check_host), port=port)
+            if any(part.strip() in ("0.0.0.0", "::", "[::]")
+                   for part in str(host).split(",")):
+                msg += t("  ⚠️ 监听所有网卡，局域网可访问")
         self.statusBar().showMessage(msg)
         return True
 
@@ -1760,19 +1779,19 @@ class MainWindow(QMainWindow):
     def _start_live_stats(self):
         """server_ready：起 /slots + /metrics 轮询 worker，点亮指标行。
 
-        连接参数取自当前参数（port 默认 9931）；host 为 0.0.0.0/:: 时
-        探回环地址（它们接受 loopback 连接，与 _is_port_in_use 同规则）；
-        unix socket（host 以 .sock 结尾）没有 HTTP 端点——不起 worker，
-        行保持灰显并带专门 tooltip。
+        连接参数取自当前参数（port 默认 9931）；host 可为逗号分隔的多地址，
+        取第一个 TCP 地址（0.0.0.0/:: 走回环，与 _is_port_in_use 同规则）；
+        整串都是 .sock 时没有 HTTP 端点——不起 worker，行保持灰显并带专门
+        tooltip。--api-prefix 会作用于 /slots 和 /metrics，必须传给 worker。
         """
         v = self._get_current_values()
         host = str(v.get("host") or "127.0.0.1")
-        if host.endswith(".sock"):
+        check_host = http_host(host)
+        if check_host is None:
             self._stop_live_stats()
             self.live_metrics.set_running(True)
             self.live_metrics.set_no_http(True)
             return
-        check_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
         try:
             port = int(v.get("port") or DEFAULT_PORT)
         except (TypeError, ValueError):
@@ -1780,7 +1799,8 @@ class MainWindow(QMainWindow):
         self._stop_live_stats()
         self.live_metrics.set_metrics_checked(bool(v.get("metrics", False)))
         self.live_metrics.set_running(True)
-        worker = LiveStatsWorker(check_host, port)
+        worker = LiveStatsWorker(check_host, port,
+                                 prefix=str(v.get("api_prefix") or ""))
         worker.stats_ready.connect(self._on_live_stats)
         worker.metrics_state.connect(self._on_metrics_state)
         worker.slots_state.connect(self._on_slots_state)
@@ -1841,14 +1861,19 @@ class MainWindow(QMainWindow):
 
     def _open_webui(self):
         url = self._get_web_address()
+        if not url:
+            ThemedMessageBox.warning(
+                self, t("警告"),
+                t("当前监听地址是 UNIX socket，没有可访问的 HTTP 界面。"))
+            return
         v = self._get_current_values()
         if not v.get("webui", True):
-            ThemedMessageBox.warning(self, t("WebUI未启用"), t("当前配置已关闭WebUI (--no-webui)，请在设置中启用后再打开。"))
+            ThemedMessageBox.warning(self, t("Llama Chat 未启用"), t("当前配置已关闭 Llama Chat (--no-webui/--no-ui)，请在设置中启用后再打开。"))
             return
         if not self.runner.is_running:
             reply = ThemedMessageBox.question(
                 self, t("服务未运行"),
-                t("服务尚未启动，是否先启动服务并打开 WebUI？\n\n地址: {url}", url=url),
+                t("服务尚未启动，是否先启动服务并打开 Llama Chat？\n\n地址: {url}", url=url),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             )
             if reply == QMessageBox.StandardButton.Yes:
@@ -1894,7 +1919,9 @@ class MainWindow(QMainWindow):
             self.btn_stop.setEnabled(True)
             self.start_time = datetime.now()
             self.timer.start(1000)
-            self.statusBar().showMessage(t("🚀 服务已启动: {url}", url=self._get_web_address()))
+            url = self._get_web_address()
+            self.statusBar().showMessage(
+                t("🚀 服务已启动: {url}", url=url) if url else t("🚀 服务已启动"))
             self._update_webui_button()
         elif state == "stopped":
             self._flush_log_tail()
@@ -1927,10 +1954,15 @@ class MainWindow(QMainWindow):
 
     def _get_web_address(self):
         v = self._get_current_values()
-        host = v.get("host", "127.0.0.1")
+        host = http_host(v.get("host", "127.0.0.1"))
+        if host is None:
+            return ""  # pure UNIX socket: no HTTP interface
         port = v.get("port", DEFAULT_PORT)
-        display_host = "127.0.0.1" if host == "0.0.0.0" else host
-        return f"http://{display_host}:{port}"
+        prefix = str(v.get("api_prefix") or "").strip().strip("/")
+        # With --api-prefix the UI root is <prefix>/ (the server mounts the
+        # built-in app at path_prefix + "/"), so keep the trailing slash.
+        suffix = f"/{prefix}/" if prefix else ""
+        return f"http://{url_host(host)}:{port}{suffix}"
 
     def _update_webui_button(self):
         v = self._get_current_values()
@@ -3343,8 +3375,9 @@ class MainWindow(QMainWindow):
                 f"free {d['free_mib']:,} MiB)" for d in devs))
         label.setVisible(True)
 
-    def _on_startup_defaults(self, defaults, chat_templates):
+    def _on_startup_defaults(self, defaults, chat_templates, help_flags=None):
         """Live-parsed defaults arrive from the startup worker."""
+        self._help_flags = set(help_flags or ())
         self._apply_startup_defaults(defaults, chat_templates)
         if self._version_checked:
             # Version is already known: refresh the drift tooltip against the
@@ -3418,7 +3451,9 @@ class MainWindow(QMainWindow):
             self.version_label.setToolTip(t("检测 llama-server 版本时出错"))
 
     def _validate_params(self):
-        from core.defaults import _FALLBACK_DEFAULTS, USER_INPUT_PARAMS
+        from core.defaults import (_FALLBACK_DEFAULTS, BUILD_CONDITIONAL_PARAMS,
+                                   USER_INPUT_PARAMS)
+        from core.params_schema import PARAMS
         missing, changed = [], []
         try:
             # Reuse the defaults parsed at startup (self.defaults) instead of spawning a
@@ -3434,6 +3469,20 @@ class MainWindow(QMainWindow):
                     missing.append(key)
                 elif current_defaults[key] != fallback_val:
                     changed.append((key, fallback_val, current_defaults[key]))
+            # The parsed-defaults dict always contains every fallback key, so
+            # the loop above can never notice a parameter removed upstream.
+            # Cross-check the schema's --help aliases against the option names
+            # actually present in the live help text. Build-conditional flags
+            # (RPC / TTS) are absent on some builds and are not drift.
+            present = getattr(self, "_help_flags", None)
+            if present:
+                for p in PARAMS:
+                    if not p.flags or p.key in USER_INPUT_PARAMS:
+                        continue
+                    if p.key in BUILD_CONDITIONAL_PARAMS:
+                        continue
+                    if not (set(p.flags) & present) and p.key not in missing:
+                        missing.append(p.key)
         except Exception:
             missing, changed = [], []
         self._drift_missing = missing
@@ -3535,8 +3584,8 @@ class MainWindow(QMainWindow):
         self.btn_stop.setToolTip(t("停止服务"))
         self.btn_copy_cmd.setText(t("📋 复制"))
         self.btn_copy_cmd.setToolTip(t("复制命令"))
-        self.btn_webui.setText(t("🌐 WebUI"))
-        self.btn_webui.setToolTip(t("打开WebUI"))
+        self.btn_webui.setText(t("🌐 Llama Chat"))
+        self.btn_webui.setToolTip(t("打开 Llama Chat"))
         self.live_metrics.retranslate_ui()
         self.btn_clear_log.setText(t("🗑️ 清空"))
         self.btn_export_log.setText(t("💾 导出"))

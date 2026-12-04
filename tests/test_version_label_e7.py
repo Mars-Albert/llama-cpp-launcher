@@ -110,6 +110,19 @@ def test_drift_button_shown_and_dialog_lists_all(window, monkeypatch):
     assert "repeat_penalty" in box.detailedText()
 
 
+def test_drift_reports_flag_removed_from_live_help(window):
+    # The parsed-defaults dict always contains every fallback key, so a
+    # parameter removed upstream is only visible by checking the option names
+    # actually defined in --help.
+    window.defaults = dict(_FALLBACK_DEFAULTS)
+    window._help_flags = {"--temp", "--top-p"}
+    window._validate_params()
+
+    assert "top_k" in window._drift_missing      # not in the live help
+    assert "temp" not in window._drift_missing   # present
+    assert "rpc" not in window._drift_missing    # build-conditional, skipped
+
+
 def test_about_dialog_includes_version(window, monkeypatch):
     window._on_version_result("0.4.0", "abc1234", "llama-server version 0.4.0 (build 10825)")
     _FakeMsgBox.instances.clear()

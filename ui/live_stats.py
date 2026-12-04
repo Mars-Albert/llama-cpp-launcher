@@ -240,14 +240,45 @@ def parse_metrics(text):
     return out
 
 
-def probe_metrics(host, port, timeout=2.0):
+def http_host(host):
+    """第一个可用于 HTTP 的监听地址；纯 UNIX socket 返回 None。
+
+    --host 现在接受逗号分隔的多地址和 .sock 路径。通配绑定地址
+    (0.0.0.0 / ::) 通过回环访问，与端口探测使用同一规则。
+    """
+    for part in str(host or "127.0.0.1").split(","):
+        h = part.strip()
+        if not h or h.endswith(".sock"):
+            continue
+        if h in ("0.0.0.0", "::", "[::]"):
+            return "127.0.0.1"
+        return h
+    return None
+
+
+def url_host(host):
+    """把 IPv6 字面量包上方括号，才能放进 URL 的 authority 部分。"""
+    s = str(host)
+    return f"[{s}]" if ":" in s and not s.startswith("[") else s
+
+
+def _url_prefix(prefix):
+    p = str(prefix or "").strip()
+    if not p:
+        return ""
+    if not p.startswith("/"):
+        p = "/" + p
+    return p.rstrip("/")
+
+
+def probe_metrics(host, port, timeout=2.0, prefix=""):
     """一次性 GET /metrics → "available" | "unsupported" | "error"。
 
     "unsupported" 对会话永久：404 或服务端 "does not support metrics"
     响应体（端点存在但 --metrics 未开）。"error" = 连接失败，由 worker
     在后续 tick 重试（有上限）。
     """
-    url = f"http://{host}:{port}/metrics"
+    url = f"http://{url_host(host)}:{port}{_url_prefix(prefix)}/metrics"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             body = resp.read(4096).decode("utf-8", "replace")
@@ -264,9 +295,13 @@ def probe_metrics(host, port, timeout=2.0):
         return "error"
 
 
-def fetch_url(host, port, path, timeout=1.0):
-    """GET 一个端点 → (text, err)；err 为 None | "404" | "error"。"""
-    url = f"http://{host}:{port}{path}"
+def fetch_url(host, port, path, timeout=1.0, prefix=""):
+    """GET 一个端点 → (text, err)；err 为 None | "404" | "error"。
+
+    prefix 是 llama-server 的 --api-prefix：它作用于所有路由（含 /slots、
+    /metrics），所以轮询必须拼上，否则设了前缀就全 404。
+    """
+    url = f"http://{url_host(host)}:{port}{_url_prefix(prefix)}{path}"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             return resp.read(1 << 20).decode("utf-8", "replace"), None
@@ -301,10 +336,11 @@ class LiveStatsWorker(QThread):
     metrics_state = pyqtSignal(str)
     slots_state = pyqtSignal(str)
 
-    def __init__(self, host, port, parent=None):
+    def __init__(self, host, port, prefix="", parent=None):
         super().__init__(parent)
         self._host = host
         self._port = int(port)
+        self._prefix = prefix
         self._stop = False
         self._last_metrics = {}
         self._last_slots = None  # 最近一次 diff_slots 的 result（合并用）
@@ -340,7 +376,8 @@ class LiveStatsWorker(QThread):
         return s
 
     def _fetch_metrics(self):
-        text, err = fetch_url(self._host, self._port, "/metrics", timeout=2.0)
+        text, err = fetch_url(self._host, self._port, "/metrics",
+                              timeout=2.0, prefix=self._prefix)
         if err is None:
             parsed = parse_metrics(text)
             if parsed:
@@ -360,7 +397,7 @@ class LiveStatsWorker(QThread):
             # --- /slots：每个 tick；404 = 端点被关，定格置灰
             if not slots_off:
                 text, err = fetch_url(self._host, self._port, "/slots",
-                                      timeout=1.0)
+                                      timeout=1.0, prefix=self._prefix)
                 if err == "404":
                     slots_off = True
                     self.slots_state.emit("off")
@@ -390,7 +427,8 @@ class LiveStatsWorker(QThread):
                         self.stats_ready.emit(self._merged())
             elif not met_final and now >= next_met_at:
                 next_met_at = now + 2.0
-                met_state = probe_metrics(self._host, self._port)
+                met_state = probe_metrics(self._host, self._port,
+                                          prefix=self._prefix)
                 met_tries += 1
                 self.metrics_state.emit(met_state)
                 if met_state == "available":

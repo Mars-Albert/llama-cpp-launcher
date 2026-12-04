@@ -22,7 +22,7 @@ USER_INPUT_PARAMS = frozenset({
     # model / multimodal / LoRA / control vector paths
     "model", "mmproj", "lora", "lora_scaled",
     "control_vector", "control_vector_scaled", "control_vector_layer_range",
-    "draft_model", "spec_draft_hf",
+    "draft_model", "spec_draft_hf", "shard",
     # user file paths and free text
     "alias", "tags", "extra_args",
     "chat_template", "chat_template_file", "chat_template_kwargs",
@@ -51,6 +51,11 @@ USER_INPUT_PARAMS = frozenset({
     # the library INFO lines the runtime-info panel parses are suppressed at 3.
     "log_verbosity",
 })
+
+# Params whose --help entry depends on how llama-server was built (RPC
+# support, audio/mtmd support). A missing flag for these is a build
+# configuration, not version drift, so _validate_params skips them.
+BUILD_CONDITIONAL_PARAMS = frozenset({"rpc", "tts_lang", "tts_voice"})
 
 _PRIO_MAP = {0: "normal", -1: "low", 1: "medium", 2: "high", 3: "realtime"}
 _PRIO_REVERSE = {v: k for k, v in _PRIO_MAP.items()}
@@ -95,6 +100,11 @@ _KNOWN_STRING_DEFAULTS = {
     "--spec-draft-cpu-mask": "",
     "--spec-draft-cpu-mask-batch": "",
     "--mmproj-device": "",
+    # llama.cpp #28390 (b10825+) changed both device descriptions to
+    # "(default: follows --device)"; without the override the generic
+    # "default: (\S+)" regex stores the literal word "follows" as the
+    # draft-device default (the main mmproj entry above is already pinned).
+    "--spec-draft-device": "",
     "--video-ffmpeg-dir": "",
 }
 
@@ -272,6 +282,26 @@ def fetch_help_text(server_path=None):
     if stdout is None and stderr is None:
         return None
     return (stdout or "") + (stderr or "")
+
+
+def help_long_flags(help_text):
+    """Long option names defined in --help output.
+
+    Only definition lines (starting at column 0 with '-') are considered;
+    continuation/description text is indented. Used by the version-drift
+    check to notice a parameter the installed llama-server no longer has.
+    """
+    flags = set()
+    for line in (help_text or "").split("\n"):
+        if not line.startswith("-"):
+            continue
+        # Aliases may mix short and long forms ("--repack, -nr,
+        # --no-repack") and long specs wrap past the description column, so
+        # parse the whole definition line. A description may mention another
+        # flag; that only adds an extra name, which is the safe direction
+        # (it can hide a removal, never invent one).
+        flags.update(re.findall(r"--[A-Za-z0-9_-]+", line))
+    return flags
 
 
 def get_default_params(server_path=None, help_text=None):

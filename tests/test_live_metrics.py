@@ -331,7 +331,7 @@ def test_worker_emits_slot_stats_and_merges_metrics(monkeypatch):
     app = _qapp()
     calls = {"i": 0}
 
-    def fake_fetch(host, port, path, timeout=1.0):
+    def fake_fetch(host, port, path, timeout=1.0, prefix=""):
         if path == "/slots":
             calls["i"] += 1
             # 后来 decode 多 5 个 token
@@ -1456,10 +1456,11 @@ class _FakeLiveWorker(QThread):
     metrics_state = pyqtSignal(str)
     slots_state = pyqtSignal(str)
 
-    def __init__(self, host, port, parent=None):
+    def __init__(self, host, port, prefix="", parent=None):
         super().__init__(parent)
         self._host = host
         self._port = port
+        self._prefix = prefix
         self.stop_requested = False
 
     def request_stop(self):
@@ -1664,6 +1665,32 @@ def test_live_row_never_starts_for_unix_socket_host(temp_settings, monkeypatch):
         # unix socket 无 HTTP 端点：七格灰显 + 专门 tooltip（区别于"未启动"）
         assert w.live_metrics._no_http is True
         assert "unix socket" in w.live_metrics._tiles["prefill"][0].toolTip()
+    finally:
+        w.close()
+
+
+def test_web_address_handles_multi_host_and_api_prefix(temp_settings,
+                                                       monkeypatch):
+    _qapp()
+    w = _window(temp_settings)
+    try:
+        monkeypatch.setattr(
+            w, "_get_current_values",
+            lambda: {"host": "0.0.0.0,192.168.1.5", "port": 9931,
+                     "api_prefix": "/llm"})
+        assert w._get_web_address() == "http://127.0.0.1:9931/llm/"
+    finally:
+        w.close()
+
+
+def test_web_address_empty_for_unix_socket(temp_settings, monkeypatch):
+    _qapp()
+    w = _window(temp_settings)
+    try:
+        monkeypatch.setattr(
+            w, "_get_current_values",
+            lambda: {"host": "/tmp/llama.sock", "port": 9931})
+        assert w._get_web_address() == ""
     finally:
         w.close()
 

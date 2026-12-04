@@ -18,13 +18,6 @@ from ui.command_builder import explicit_eligible
 
 logger = logging.getLogger(__name__)
 
-# Shared combo item lists
-CACHE_TYPE_ITEMS = ["f16", "bf16", "f32", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"]
-SPEC_TYPE_ITEMS = ["none", "draft-simple", "draft-eagle3", "draft-mtp", "draft-dflash", "draft-dspark", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache"]
-LOAD_MODE_ITEMS = ["auto", "none", "mmap", "mlock", "mmap+mlock", "dio"]
-DRAFT_PRIO_ITEMS = ["normal", "medium", "high", "realtime"]
-
-
 class _CheckGrid(QWidget):
     """Checkbox grid for checklist params (schema widget='checklist').
 
@@ -411,6 +404,11 @@ class AdvancedPanel(QWidget):
         return w, lst
 
     def _add_to_list(self, lst, title, filter_str):
+        # Qt expects "Description (*.ext)". A bare description matches no
+        # files; on Windows the dialog then lists only folders and reads as
+        # a directory picker. Fall back to all files as a safety net.
+        if "(" not in str(filter_str or ""):
+            filter_str = "All Files (*)"
         path, _ = QFileDialog.getOpenFileName(self, title, "", filter_str)
         if path:
             lst.addItem(path)

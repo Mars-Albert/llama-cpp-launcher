@@ -42,6 +42,9 @@ HELP_TEXTS = {
     "video_fps": "视频的目标帧率（fps）。仅视觉模型的视频输入使用。",
     "video_timestamp_interval": "视频转写中两次文本时间戳的间隔（毫秒）。",
     "video_ffmpeg_dir": "包含 ffmpeg 与 ffprobe 可执行文件的目录；留空 = 从 PATH 中查找。",
+    "shard": "主模型之外的额外 GGUF 分片文件（逗号分隔，可多次指定；路径可位于任意位置）。--ple 是 --shard 的别名，用于加载外部 PLE 分片。",
+    "tts_lang": "音频生成使用的语言（ISO 639-1，如 zh、en）。仅对支持 TTS 的音频模型有效。",
+    "tts_voice": "音频生成使用的音色（具体取值由模型决定）。仅对支持 TTS 的音频模型有效。",
 
     # ---------- context ----------
     "ctx_size": "提示词上下文长度（token 数，n_ctx），决定模型能“记住”多长的历史。0 = 使用模型默认值。调大更耗内存，超出模型训练长度时需配合 RoPE/YaRN 设置扩展。",
@@ -54,7 +57,6 @@ HELP_TEXTS = {
     "cache_ram": "提示词缓存的最大容量（MiB）。-1 = 不限制，0 = 禁用。",
     "cache_idle_slots": "新任务到来时把空闲槽位保存进提示词缓存，使用统一 KV 时再清空。需要 cache-ram。默认开启。",
     "context_shift": "无限生成时上下文写满后，自动丢弃最旧的一段 KV 继续生成（会忘记最早的内容）。",
-    "defrag_thold": "（已弃用）KV 缓存碎片整理阈值，现由缓存复用等机制取代，保持默认即可。",
     "ctx_checkpoints": "每个槽位最多创建的上下文检查点数。检查点支持把生成回滚到之前的位置（分支对话）。",
     "checkpoint_min_step": "两个上下文检查点之间的最小间隔（token 数）。0 = 无下限。",
     "kv_offload": "是否将 KV 缓存卸载到 GPU。显存紧张时可关闭，让 KV 留在内存中。",
@@ -71,6 +73,7 @@ HELP_TEXTS = {
     "yarn_attn_factor": "YaRN：sqrt(t) 缩放或注意力幅度因子。",
     "yarn_beta_slow": "YaRN：高修正维度 alpha。",
     "yarn_beta_fast": "YaRN：低修正维度 beta。",
+    "kv_unified_per_slot": "每个并行槽位的上下文上限；不设置时行为不变。未指定 --ctx-size 时，统一 KV 池按 并行数 × 本值 分配。",
 
     # ---------- sampling ----------
     "temp": "采样温度，控制随机性：越低越确定、越集中，越高越发散。0 = 贪心解码（总是选概率最高的 token）。常用 0.5–1.0。",
@@ -115,7 +118,7 @@ HELP_TEXTS = {
     "host": "服务监听地址。127.0.0.1 仅限本机访问，0.0.0.0 允许局域网内其他设备访问。地址以 .sock 结尾时绑定 UNIX socket。",
     "port": "服务监听的 HTTP 端口。",
     "parallel": "服务端槽位数（并发请求数）。-1 = 按内存自动决定。每个槽位有独立的 KV 缓存，槽位越多可同时进行的对话越多。",
-    "webui": "是否启用内置 Web UI（启动后访问 http://地址:端口 的内置网页）。",
+    "webui": "是否启用内置聊天界面 Llama Chat（启动后访问 http://地址:端口 的内置网页）。上游已把 WebUI 更名为 Llama Chat，--ui 与 --webui 等价。",
     "verbose": "是否输出最详细的调试日志（记录所有级别的信息），用于排查问题。",
     "reasoning": "聊天中是否启用思考/推理（on / off / auto）。auto = 由聊天模板自动检测（如 DeepSeek-R1 系列）；off = 不输出思考过程。",
     "reasoning_effort": "传给聊天模板的推理强度级别：default = 保持模板默认，或指定 minimal / low / medium / high / xhigh / max 等级别。仅对支持 reasoning effort 的模板生效。",
@@ -132,6 +135,7 @@ HELP_TEXTS = {
     "cpu_moe": "把所有 MoE（混合专家）层的权重保留在 CPU 内存中（其余层仍可卸载到 GPU），可显著节省显存，MoE 模型常用。",
     "n_cpu_moe": "把前 N 层的 MoE 权重保留在 CPU 内存中。",
     "moe_cache_mib": "驻留 CPU 的 MoE 专家权重所用的 GPU 缓存大小（MiB），多 GPU 时按 --tensor-split 分摊。0 = 禁用。",
+    "moe_cache_cpu_share": "MoE 缓存已满后，未命中的专家由 CPU 直接从宿主内存计算（而不是先上传到 GPU）的比例，范围 0–1。默认 0（全部上传）。",
     "n_cpu_ffn": "把前 N 层的稠密 FFN 权重保留在 CPU 内存中（稠密模型；MoE 专家权重用 --n-cpu-moe）。",
     "no_host": "绕过 host buffer，允许使用额外的缓冲区。",
     "repack": "是否启用权重重打包（把权重重排成更适合计算的布局）。",
@@ -192,6 +196,7 @@ HELP_TEXTS = {
     "models_max": "路由器服务同时加载的最大模型数，0 = 不限制。",
     "models_memory_margin": "路由器服务：每块设备保留的空闲显存（MiB），新模型放不下时按 LRU 卸载已加载的模型。0 = 禁用。",
     "models_autoload": "路由器服务是否自动加载模型（按需加载请求到的模型）。",
+    "media_allow_private_urls": "允许 http(s) 媒体 URL 指向本地或内网地址。默认只允许公网地址；开启后本地/局域网媒体才能被加载，但会增加 SSRF 风险，仅在可信环境使用。",
 
     # ---------- spec ----------
     "draft_model": "投机解码用的草稿模型（GGUF），供 draft-* 类投机使用。必须与主模型配套（同架构、分词器）；EAGLE-3/DFlash/DSpark 草稿模型需用 --target-model-dir 转换。",
@@ -234,6 +239,7 @@ HELP_TEXTS = {
     "spec_ngram_map_k4v_min_hits": "ngram-map-k4v：key 必须在历史中出现的最少次数（默认 1）。适合大量较长重复的场景。",
     "lookup_cache_static": "lookup 解码用的静态查找缓存文件路径（预先构建，生成过程中不更新）。",
     "lookup_cache_dynamic": "lookup 解码用的动态查找缓存文件路径（生成过程中持续更新累积）。",
+    "spec_default": "启用一套默认的投机解码配置（当前为 ngram-mod：n-match=24、n-min=48、n-max=64）。可与 --spec-type 叠加使用。",
 
     # ---------- chat ----------
     "jinja": "是否使用 Jinja 模板引擎处理聊天（推荐）。绝大多数现代模型的对话格式依赖模型文件内嵌的 Jinja 模板，禁用会回退到内置模板。",
@@ -249,11 +255,14 @@ HELP_TEXTS = {
 
     # ---------- agent ----------
     "agent": "是否启用 CORS 代理和全部内置工具（AI agent 能力）。出于安全考虑，默认会把 --cors-origins 限制为 localhost。不可信环境请勿启用。",
-    "tools": "为 AI agent 启用内置工具（实验性）：勾选需要的工具（read_file、file_glob_search、grep_search、exec_shell_command、write_file、edit_file、get_datetime、get_info）。出于安全考虑，默认会把 --cors-origins 限制为 localhost。不可信环境请勿启用。",
+    "tools": "为 AI agent 启用内置工具（实验性）：勾选需要的工具（read_file、file_glob_search、grep_search、exec_shell_command、write_file、edit_file、get_info）。出于安全考虑，默认会把 --cors-origins 限制为 localhost。不可信环境请勿启用。",
     "tools_runtime": "在隔离的运行时环境中执行工具（实验性）：docker:<镜像>/podman:<镜像> = 新建容器并复用、服务退出时清理；docker-container:<id>/podman-container:<id> = 复用已有容器（退出不停止）；ssh:<目标> = 通过 SSH 在远程 POSIX 主机执行（需密钥认证+受信主机密钥）。默认使用宿主环境。",
     "mcp_servers_config": "MCP 服务器定义 JSON 文件的路径（Cursor 兼容格式）。不可信环境请勿启用；出于安全考虑，默认会把 --cors-origins 限制为 localhost。",
     "mcp_servers_json": "MCP 服务器定义的 JSON 文本（Cursor 兼容格式，直接粘贴）。不可信环境请勿启用；出于安全考虑，默认会把 --cors-origins 限制为 localhost。",
     "webui_mcp_proxy": "是否启用 MCP CORS 代理（实验性）。不可信环境请勿启用。",
+    "allow_unauthenticated_tools": "允许在非回环地址且未设置 API key 时启用服务端工具 / MCP / MCP 代理。仅限可信网络；默认关闭时这种组合会让服务拒绝启动。",
+    "ui_agent": "在 Llama Chat 中启用 agent 模式，但服务端不启用任何工具：只使用浏览器端工具和浏览器自行访问的 MCP 服务器，没有服务端工具和 MCP 代理。已启用 --agent / --tools / --ui-mcp-proxy 时无需再加。",
+    "ui_mcp_proxy_allow_private_urls": "允许 MCP CORS 代理访问本地或内网地址（如 localhost 上的 MCP 服务器）。默认只允许公网地址；仅对 --ui-mcp-proxy 生效。",
 
     # ---------- advanced ----------
     "special": "是否输出特殊 token（如 bos/eos）。默认关闭。",
